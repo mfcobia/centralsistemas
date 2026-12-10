@@ -183,7 +183,11 @@ function mapRegistroFromDb(row) {
     foto: row.foto,
     png_url: row.png_url,
     htmlAssinatura: row.html_assinatura,
-    status: row.status === "erro" ? "Erro" : (row.html_assinatura ? "Gerada" : "Pendente"),
+    status: row.status === "erro" ? "Erro"
+      : (row.status === "enviada" && row.data_envio) ? "Enviada"
+      : row.status === "aprovada" ? "Enviando"
+      : (row.html_assinatura ? "Gerada" : "Pendente"),
+    dataEnvio: row.data_envio ? `${formatarData(row.data_envio)} ${formatarHora(row.data_envio)}` : "",
     atualizado: formatarData(row.ultima_atualizacao),
     data: formatarData(row.ultima_atualizacao),
     dataCriacaoRaw: row.data_criacao,
@@ -272,6 +276,22 @@ async function carregarImagem(src) {
 }
 
 const BUCKET_FOTOS = "fotos-colaboradores";
+
+// Envio automático: o botão "Aprovar e enviar" marca a linha como `aprovada`
+// e chama este webhook do Make (cenário "Fluxo 3"), que manda ao solicitante
+// um e-mail com a assinatura (PNG) e o passo a passo, e depois marca a linha
+// como `enviada`.
+const WEBHOOK_ENVIO = "https://hook.us2.make.com/gajmmcowjnc4ltiqdfko484f3x2mc8vs";
+const PASTA_PNG = "assinaturas-png";
+
+function blobParaBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result).split(",")[1] || "");
+    r.onerror = () => reject(new Error("falha ao ler o PNG"));
+    r.readAsDataURL(blob);
+  });
+}
 
 async function carregarFoto(url) {
   if (!url) return null;
@@ -477,6 +497,8 @@ const STATUS_STYLES = {
   "Aguardando Aprovação": { bg: "bg-amber-50", text: "text-amber-700", dot: "#F59E0B" },
   Aprovada: { bg: "bg-emerald-50", text: "text-emerald-700", dot: "#1a934d" },
   Gerada: { bg: "bg-emerald-50", text: "text-emerald-700", dot: "#1a934d" },
+  Enviando: { bg: "bg-amber-50", text: "text-amber-700", dot: "#F59E0B" },
+  Enviada: { bg: "bg-sky-50", text: "text-sky-700", dot: "#479ed6" },
   Erro: { bg: "bg-red-50", text: "text-red-700", dot: "#EF4444" },
   Ativo: { bg: "bg-emerald-50", text: "text-emerald-700", dot: "#1a934d" },
   "Sem Assinatura": { bg: "bg-gray-100", text: "text-gray-500", dot: "#9CA3AF" },
@@ -743,9 +765,9 @@ function ColaboradoresPage({ t, darkMode, colaboradores, search, setSearch, onGe
   );
 }
 
-const FILTERS = ["Todos", "Gerada", "Pendente", "Erro"];
+const FILTERS = ["Todos", "Gerada", "Enviando", "Enviada", "Pendente", "Erro"];
 
-function AssinaturasPage({ t, darkMode, assinaturas, onView, onAdvance, onBaixar }) {
+function AssinaturasPage({ t, darkMode, assinaturas, onView, onAdvance, onBaixar, onAprovarEnviar, enviandoId }) {
   const [filter, setFilter] = useState("Todos");
   const filtered = filter === "Todos" ? assinaturas : assinaturas.filter((a) => a.status === filter);
 
@@ -797,7 +819,17 @@ function AssinaturasPage({ t, darkMode, assinaturas, onView, onAdvance, onBaixar
                       <button title="Baixar PNG" onClick={() => onBaixar(a)} className={`p-1.5 rounded-lg ${t.hover}`}>
                         <Icon name="download" size={15} style={{ color: BRAND_MID }} />
                       </button>
-                      {a.status !== "Gerada" && (
+                      {["Gerada", "Enviando", "Enviada"].includes(a.status) && (
+                        <button
+                          title={a.status === "Gerada" ? `Aprovar e enviar para ${a.email || "(sem e-mail)"}` : `Reenviar para ${a.email || "(sem e-mail)"}`}
+                          onClick={() => onAprovarEnviar(a)}
+                          disabled={enviandoId === a.id}
+                          className={`p-1.5 rounded-lg ${t.hover} disabled:opacity-50`}
+                        >
+                          <Icon name={enviandoId === a.id ? "loader-2" : "send"} size={15} className={enviandoId === a.id ? "animate-spin" : ""} style={{ color: BRAND_GREEN }} />
+                        </button>
+                      )}
+                      {!["Gerada", "Enviando", "Enviada"].includes(a.status) && (
                         <button title="Gerar assinatura" onClick={() => onAdvance(a)} className={`p-1.5 rounded-lg ${t.hover}`}>
                           <Icon name="refresh-cw" size={15} style={{ color: a.status === "Erro" ? "#EF4444" : BRAND_GREEN }} />
                         </button>
@@ -860,17 +892,16 @@ function RevisaoPage({ t, darkMode, assinaturas, onView, onAdvance, onReprovar, 
   );
 }
 
-function PreviewModal({ colaborador, assinatura, onClose, onRegenerar, onEnviarRevisao, onGerar, onBaixar, onFotoAlterada, loading, t }) {
+function PreviewModal({ colaborador, assinatura, onClose, onRegenerar, onEnviarRevisao, onGerar, onBaixar, onAprovarEnviar, enviando, onFotoAlterada, loading, t }) {
   const [copied, setCopied] = useState(false);
   const [modelo, setModelo] = useState(() => modeloPadrao(colaborador));
   const [foto, setFoto] = useState(null);
   const [fotoErro, setFotoErro] = useState("");
   const [fotoAviso, setFotoAviso] = useState("");
   const [salvandoFoto, setSalvandoFoto] = useState(false);
-  const [confirmarRemocao, setConfirmarRemocao] = useState(false);
   const [previewUrl, setPreviewUrl] = useState("");
 
-  useEffect(() => { setModelo(modeloPadrao(colaborador)); setFotoErro(""); setFotoAviso(""); setConfirmarRemocao(false); }, [colaborador && colaborador.id]);
+  useEffect(() => { setModelo(modeloPadrao(colaborador)); setFotoErro(""); setFotoAviso(""); }, [colaborador && colaborador.id]);
 
   useEffect(() => {
     let ativo = true;
@@ -919,7 +950,6 @@ function PreviewModal({ colaborador, assinatura, onClose, onRegenerar, onEnviarR
   };
 
   const removerFoto = async () => {
-    setConfirmarRemocao(false);
     setFotoErro(""); setFotoAviso("");
     setFoto(null);
     const { error } = await sb.from("assinaturas").update({ foto: null }).eq("id", colaborador.id);
@@ -990,14 +1020,7 @@ function PreviewModal({ colaborador, assinatura, onClose, onRegenerar, onEnviarR
                     {salvandoFoto ? "Salvando..." : foto ? "Trocar foto" : "Enviar foto"}
                     <input id="foto-colaborador" type="file" accept="image/*" className="hidden" onChange={escolherFoto} disabled={salvandoFoto} />
                   </label>
-                  {foto && !salvandoFoto && !confirmarRemocao && <button onClick={() => setConfirmarRemocao(true)} className={`text-xs font-semibold ${t.subtext}`}>Remover foto</button>}
-                  {confirmarRemocao && (
-                    <span className="flex items-center gap-2 text-xs">
-                      <span className={t.text}>Remover a foto de {colaborador.nome.split(" ")[0]}?</span>
-                      <button onClick={removerFoto} className="px-2 py-1 rounded-md font-semibold text-white" style={{ background: "#B91C1C" }}>Sim, remover</button>
-                      <button onClick={() => setConfirmarRemocao(false)} className={`px-2 py-1 rounded-md font-semibold border ${t.text} ${t.border}`}>Cancelar</button>
-                    </span>
-                  )}
+                  {foto && !salvandoFoto && <button onClick={removerFoto} className={`text-xs font-semibold ${t.subtext}`}>Remover foto</button>}
                 </div>
               </div>
               <p className={`text-xs ${fotoErro ? "text-red-600" : t.subtext}`}>
@@ -1005,6 +1028,20 @@ function PreviewModal({ colaborador, assinatura, onClose, onRegenerar, onEnviarR
               </p>
 
               <div className="grid grid-cols-2 gap-2">
+                <button
+                  onClick={() => onAprovarEnviar(colaborador, { modelo, foto })}
+                  disabled={enviando || salvandoFoto || !colaborador.email}
+                  className="col-span-2 flex items-center justify-center gap-2 px-3 py-3 rounded-lg text-sm font-semibold text-white disabled:opacity-60"
+                  style={{ background: BRAND_MID }}
+                >
+                  <Icon name={enviando ? "loader-2" : "send"} size={15} className={enviando ? "animate-spin" : ""} />
+                  {enviando ? "Enviando..." : colaborador.status === "Enviada" ? "Reenviar por e-mail" : "Aprovar e enviar por e-mail"}
+                </button>
+                <p className={`col-span-2 -mt-1 text-xs text-center ${colaborador.email ? t.subtext : "text-red-600"}`}>
+                  {colaborador.email
+                    ? <>Vai para <strong>{colaborador.email}</strong>: um e-mail com a assinatura pronta e o passo a passo para configurar.{colaborador.dataEnvio ? ` Último envio: ${colaborador.dataEnvio}.` : ""}</>
+                    : "Este colaborador está sem e-mail cadastrado."}
+                </p>
                 <button onClick={() => onRegenerar(colaborador)} className={`col-span-2 order-last flex items-center justify-center gap-2 px-3 py-2 rounded-lg text-sm font-medium border ${t.text} ${t.border} ${t.hover}`}>
                   <Icon name="refresh-cw" size={14} /> Regenerar
                 </button>
@@ -1447,6 +1484,7 @@ function App({ usuario, onSair }) {
   const [previewColab, setPreviewColab] = useState(null);
   const [previewLoading, setPreviewLoading] = useState(false);
   const [editColab, setEditColab] = useState(null);
+  const [enviandoId, setEnviandoId] = useState(null);
 
   const t = useTheme(darkMode);
 
@@ -1482,7 +1520,8 @@ function App({ usuario, onSair }) {
   const handleGerar = async (registro) => {
     setGeneratingId(registro.id);
     const html = generateSignatureHTML(registro);
-    const { error } = await sb.from("assinaturas").update({ html_assinatura: html, status: "enviada" }).eq("id", registro.id);
+    // Gerar não envia nada: fica aguardando o "Aprovar e enviar".
+    const { error } = await sb.from("assinaturas").update({ html_assinatura: html, status: "aguardando_aprovacao" }).eq("id", registro.id);
     setGeneratingId(null);
     if (error) {
       notify(`Erro ao gerar assinatura de ${registro.nome}`, "error");
@@ -1497,7 +1536,7 @@ function App({ usuario, onSair }) {
   const handleRegenerar = async (registro) => {
     setPreviewLoading(true);
     const html = generateSignatureHTML(registro);
-    const { error } = await sb.from("assinaturas").update({ html_assinatura: html, status: "enviada" }).eq("id", registro.id);
+    const { error } = await sb.from("assinaturas").update({ html_assinatura: html, status: "aguardando_aprovacao" }).eq("id", registro.id);
     setPreviewLoading(false);
     if (error) {
       notify(`Erro ao regenerar assinatura de ${registro.nome}`, "error");
@@ -1538,6 +1577,59 @@ function App({ usuario, onSair }) {
     }
   };
 
+  // Aprova e dispara o envio por e-mail ao solicitante (via Make).
+  const handleAprovarEnviar = async (registro, opts) => {
+    if (!registro.email) { notify(`${registro.nome} está sem e-mail cadastrado`, "error"); return; }
+    const reenvio = registro.status === "Enviada";
+    const pergunta = reenvio
+      ? `Reenviar a assinatura de ${registro.nome} para ${registro.email}?`
+      : `Aprovar a assinatura de ${registro.nome} e enviar para ${registro.email}?`;
+    if (!window.confirm(pergunta)) return;
+    setEnviandoId(registro.id);
+    try {
+      const blob = await gerarAssinaturaPNGBlob(registro, opts || {});
+      const base64 = await blobParaBase64(blob);
+
+      // Guarda o PNG aprovado no Storage (o link entra no passo a passo do Gmail).
+      // Se o upload não estiver liberado, o envio segue só com o anexo.
+      let pngUrl = null;
+      try {
+        const caminho = `${PASTA_PNG}/${registro.id}-${Date.now()}.png`;
+        const { error: eUp } = await sb.storage.from(BUCKET_FOTOS).upload(caminho, blob, { contentType: "image/png", upsert: false });
+        if (!eUp) pngUrl = sb.storage.from(BUCKET_FOTOS).getPublicUrl(caminho).data.publicUrl;
+      } catch (e) { /* segue sem link */ }
+
+      const atualizacao = { status: "aprovada", data_aprovacao: new Date().toISOString() };
+      if (pngUrl) atualizacao.png_url = pngUrl;
+      const { error } = await sb.from("assinaturas").update(atualizacao).eq("id", registro.id);
+      if (error) throw new Error(error.message);
+
+      const form = new FormData();
+      form.append("id", String(registro.id));
+      form.append("png", base64);
+      let confirmado = false;
+      try {
+        const resp = await fetch(WEBHOOK_ENVIO, { method: "POST", body: form });
+        const texto = await resp.text();
+        confirmado = resp.ok && /"ok"\s*:\s*true/.test(texto);
+      } catch (e) { /* o pedido pode ter chegado mesmo sem resposta legível */ }
+
+      if (confirmado) {
+        notify(`Assinatura enviada para ${registro.email}`);
+        await registrarLog(`Assinatura de ${registro.nome} aprovada e enviada para ${registro.email}`);
+      } else {
+        notify(`Assinatura aprovada. O envio para ${registro.email} está em andamento.`);
+        await registrarLog(`Assinatura de ${registro.nome} aprovada; envio para ${registro.email} solicitado`, "info");
+      }
+    } catch (e) {
+      notify(`Não foi possível aprovar a assinatura de ${registro.nome}`, "error");
+      await registrarLog(`Falha ao aprovar/enviar assinatura de ${registro.nome}: ${(e && e.message) || e}`, "erro");
+    }
+    setEnviandoId(null);
+    setPreviewColab(null);
+    carregarDados();
+  };
+
   const handleSaveEdit = async (updated) => {
     const { error } = await sb.from("assinaturas").update({ nome: updated.nome, cargo: updated.cargo, telefone: updated.telefone }).eq("id", updated.id);
     if (!error) notify(`Dados de ${updated.nome} atualizados`);
@@ -1568,7 +1660,7 @@ function App({ usuario, onSair }) {
                 <ColaboradoresPage t={t} darkMode={darkMode} colaboradores={registros} search={search} setSearch={setSearch} onGerar={handleGerar} generatingId={generatingId} onView={setPreviewColab} onEdit={setEditColab} />
               )}
               {page === "assinaturas" && (
-                <AssinaturasPage t={t} darkMode={darkMode} assinaturas={registros} onView={setPreviewColab} onAdvance={handleAdvance} onBaixar={handleBaixar} />
+                <AssinaturasPage t={t} darkMode={darkMode} assinaturas={registros} onView={setPreviewColab} onAdvance={handleAdvance} onBaixar={handleBaixar} onAprovarEnviar={handleAprovarEnviar} enviandoId={enviandoId} />
               )}
               {page === "templates" && <TemplatesPage t={t} onSave={notify} />}
               {page === "historico" && <HistoricoPage t={t} historico={historico} />}
@@ -1587,6 +1679,8 @@ function App({ usuario, onSair }) {
           onEnviarRevisao={handleEnviarRevisao}
           onGerar={handleGerar}
           onBaixar={handleBaixar}
+          onAprovarEnviar={handleAprovarEnviar}
+          enviando={enviandoId === previewColab.id}
           onFotoAlterada={(id, url) => { setPreviewColab((p) => (p && p.id === id ? { ...p, foto: url } : p)); carregarDados(); }}
           loading={previewLoading}
           t={t}
