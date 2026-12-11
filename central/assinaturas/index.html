@@ -278,10 +278,11 @@ async function carregarImagem(src) {
 const BUCKET_FOTOS = "fotos-colaboradores";
 
 // Envio automático: o botão "Aprovar e enviar" marca a linha como `aprovada`
-// e chama este webhook do Make (cenário "Fluxo 3"), que manda ao solicitante
-// um e-mail com a assinatura (PNG) e o passo a passo, e depois marca a linha
-// como `enviada`.
-const WEBHOOK_ENVIO = "https://hook.us2.make.com/gajmmcowjnc4ltiqdfko484f3x2mc8vs";
+// e chama o Google Apps Script de envio (arquivo envio-assinaturas.gs), que
+// manda ao solicitante um e-mail com a assinatura (PNG) e o passo a passo.
+// Quando o script confirma, a Central marca a linha como `enviada`.
+// Cole aqui a URL do App da Web (termina em /exec) depois de implantar o script.
+const URL_SCRIPT_ENVIO = "https://script.google.com/macros/s/AKfycbwbbT76EF0wnST_cJ3cGTPj8vx1NCMUedPBaGMqjTVy286fyDSfN0r8bS5ZWidy55I9/exec";
 const PASTA_PNG = "assinaturas-png";
 
 function blobParaBase64(blob) {
@@ -1577,7 +1578,7 @@ function App({ usuario, onSair }) {
     }
   };
 
-  // Aprova e dispara o envio por e-mail ao solicitante (via Make).
+  // Aprova e dispara o envio por e-mail ao solicitante (via Google Apps Script).
   const handleAprovarEnviar = async (registro, opts) => {
     if (!registro.email) { notify(`${registro.nome} está sem e-mail cadastrado`, "error"); return; }
     const reenvio = registro.status === "Enviada";
@@ -1587,6 +1588,11 @@ function App({ usuario, onSair }) {
     if (!window.confirm(pergunta)) return;
     setEnviandoId(registro.id);
     try {
+      if (!URL_SCRIPT_ENVIO) throw new Error("URL do script de envio não configurada (URL_SCRIPT_ENVIO)");
+      const { data: sessao } = await sb.auth.getSession();
+      const token = sessao && sessao.session && sessao.session.access_token;
+      if (!token) throw new Error("sessão expirada, entre de novo na Central");
+
       const blob = await gerarAssinaturaPNGBlob(registro, opts || {});
       const base64 = await blobParaBase64(blob);
 
@@ -1604,25 +1610,31 @@ function App({ usuario, onSair }) {
       const { error } = await sb.from("assinaturas").update(atualizacao).eq("id", registro.id);
       if (error) throw new Error(error.message);
 
-      const form = new FormData();
-      form.append("id", String(registro.id));
-      form.append("png", base64);
-      let confirmado = false;
+      // Formulário simples (sem preflight de CORS), aceito pelo Apps Script.
+      const corpo = new URLSearchParams({ id: String(registro.id), token, png: base64 });
+      let resultado = null;
       try {
-        const resp = await fetch(WEBHOOK_ENVIO, { method: "POST", body: form });
-        const texto = await resp.text();
-        confirmado = resp.ok && /"ok"\s*:\s*true/.test(texto);
-      } catch (e) { /* o pedido pode ter chegado mesmo sem resposta legível */ }
+        const resp = await fetch(URL_SCRIPT_ENVIO, { method: "POST", body: corpo });
+        resultado = await resp.json();
+      } catch (e) {
+        resultado = { ok: false, erro: "sem resposta do script de envio" };
+      }
 
-      if (confirmado) {
+      if (resultado && resultado.ok) {
+        const { error: eEnv } = await sb.from("assinaturas")
+          .update({ status: "enviada", data_envio: new Date().toISOString() }).eq("id", registro.id);
         notify(`Assinatura enviada para ${registro.email}`);
         await registrarLog(`Assinatura de ${registro.nome} aprovada e enviada para ${registro.email}`);
+        if (eEnv) await registrarLog(`E-mail enviado, mas o status de ${registro.nome} não foi atualizado: ${eEnv.message}`, "erro");
       } else {
-        notify(`Assinatura aprovada. O envio para ${registro.email} está em andamento.`);
-        await registrarLog(`Assinatura de ${registro.nome} aprovada; envio para ${registro.email} solicitado`, "info");
+        // Volta para "Gerada" para não ficar presa em "Enviando".
+        await sb.from("assinaturas").update({ status: "aguardando_aprovacao" }).eq("id", registro.id);
+        const motivo = (resultado && resultado.erro) || "erro desconhecido";
+        notify(`O e-mail para ${registro.email} não foi enviado: ${motivo}`, "error");
+        await registrarLog(`Falha no envio da assinatura de ${registro.nome} para ${registro.email}: ${motivo}`, "erro");
       }
     } catch (e) {
-      notify(`Não foi possível aprovar a assinatura de ${registro.nome}`, "error");
+      notify(`Não foi possível aprovar a assinatura de ${registro.nome}: ${(e && e.message) || e}`, "error");
       await registrarLog(`Falha ao aprovar/enviar assinatura de ${registro.nome}: ${(e && e.message) || e}`, "erro");
     }
     setEnviandoId(null);
